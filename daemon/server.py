@@ -223,7 +223,6 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
     _set_progress(
         url,
         id=_simple_hash(url),
-        url=url,
         title=title_hint or "",
         status="downloading",
         stage="resolving",
@@ -420,7 +419,6 @@ def download_direct(direct_url: str, referer: str, filename: str, page_url: str)
     _set_progress(
         page_url,
         id=_simple_hash(page_url),
-        url=page_url,
         title=title,
         status="downloading",
         stage="downloading",
