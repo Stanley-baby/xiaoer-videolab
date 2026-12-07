@@ -86,7 +86,10 @@ const ICONS = {
 let currentTabUrl = "";
 let currentTabTitle = "";
 let pollTimer = null;
-let _hadActive = false;
+
+function syncBackgroundBadge() {
+  chrome.runtime.sendMessage({ type: "sync-badge" }).catch(() => {});
+}
 
 // ── init ──────────────────────────────────────────────
 
@@ -140,6 +143,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   await loadHistory();
+  syncBackgroundBadge();
 });
 
 window.addEventListener("beforeunload", stopPolling);
@@ -209,7 +213,6 @@ async function loadHistory() {
 
   if (combined.length === 0) {
     stopPolling();
-    if (_hadActive) { chrome.action.setBadgeText({ text: "" }); _hadActive = false; }
     if (!cached || cached.length === 0) {
       if (!daemonOnline) { show("daemonOffline"); applyTranslations(); return; }
       show("emptyState"); applyTranslations(); return;
@@ -218,18 +221,8 @@ async function loadHistory() {
   }
 
   const activeItems = combined.filter(e => e.status === "queued" || e.status === "downloading");
-  const hasActive = activeItems.length > 0;
-  if (hasActive) {
-    const first = activeItems[0];
-    const badgeText = typeof first.percent === "number" ? `${Math.round(first.percent)}%` : "…";
-    chrome.action.setBadgeText({ text: badgeText });
-    chrome.action.setBadgeBackgroundColor({ color: "#3498db" });
-    startPolling();
-  } else {
-    if (_hadActive) chrome.action.setBadgeText({ text: "" });
-    stopPolling();
-  }
-  _hadActive = hasActive;
+  if (activeItems.length > 0) startPolling();
+  else stopPolling();
 
   await chrome.storage.local.set({ [CACHE_KEY]: combined });
   if (cached && JSON.stringify(cached) === JSON.stringify(combined)) return;
@@ -722,9 +715,7 @@ async function onQueued(url, title) {
   const { [STORAGE_KEY]: pending = [] } = await chrome.storage.local.get(STORAGE_KEY);
   pending.unshift(entry);
   await chrome.storage.local.set({ [STORAGE_KEY]: pending });
-  chrome.action.setBadgeText({ text: "✓" });
-  chrome.action.setBadgeBackgroundColor({ color: "#27ae60" });
-  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 3500);
+  syncBackgroundBadge();
   showMsg(t("sent"), "success");
   await loadHistory();
   startPolling();
@@ -827,6 +818,7 @@ async function removePending(url) {
   const filtered = pending.filter(p => p.url !== url);
   if (filtered.length === pending.length) return;
   await chrome.storage.local.set({ [STORAGE_KEY]: filtered });
+  syncBackgroundBadge();
   await loadHistory();
 }
 

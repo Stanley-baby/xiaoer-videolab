@@ -5,6 +5,16 @@ const DAEMON = "http://127.0.0.1:7788";
 const APP = "Xiaoer VideoLab";
 const STORAGE_KEY = "videolab_pending";
 
+let badgeTimer = null;
+let wasActive = false;
+let flashTimer = null;
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === "sync-badge") startBadgePolling();
+});
+chrome.runtime.onStartup.addListener(() => syncBadgeOnce());
+chrome.runtime.onInstalled.addListener(() => syncBadgeOnce());
+
 if (chrome.action) {
   chrome.action.onClicked.addListener(async (tab) => {
     if (!tab?.url || !/^https?:/.test(tab.url)) {
@@ -27,6 +37,7 @@ if (chrome.action) {
         const { [STORAGE_KEY]: pending = [] } = await chrome.storage.local.get(STORAGE_KEY);
         pending.unshift({ id: simpleHash(tab.url), url: tab.url, status: "queued", timestamp: new Date().toISOString() });
         await chrome.storage.local.set({ [STORAGE_KEY]: pending });
+        startBadgePolling();
       } else {
         const txt = await res.text();
         flashBadge("!", "#e67e22");
@@ -42,11 +53,57 @@ if (chrome.action) {
   });
 }
 
-function flashBadge(text, color) {
+function flashBadge(text, color, ms = 3500) {
   if (!chrome.action) return;
+  if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
   chrome.action.setBadgeText({ text });
   chrome.action.setBadgeBackgroundColor({ color });
-  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 3500);
+  flashTimer = setTimeout(() => {
+    flashTimer = null;
+    chrome.action.setBadgeText({ text: "" });
+  }, ms);
+}
+
+function stopBadgePolling() {
+  if (badgeTimer) { clearInterval(badgeTimer); badgeTimer = null; }
+}
+
+function startBadgePolling() {
+  syncBadgeOnce();
+  if (!badgeTimer) badgeTimer = setInterval(syncBadgeOnce, 1500);
+}
+
+async function syncBadgeOnce() {
+  if (!chrome.action) return;
+  try {
+    const res = await fetch(`${DAEMON}/history`, { signal: AbortSignal.timeout(2500) });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const entries = await res.json();
+    const active = Array.isArray(entries)
+      ? entries.filter((e) => e.status === "queued" || e.status === "downloading")
+      : [];
+    if (active.length > 0) {
+      if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
+      const first = active[0];
+      const text = typeof first.percent === "number" ? `${Math.round(first.percent)}%` : "…";
+      chrome.action.setBadgeText({ text });
+      chrome.action.setBadgeBackgroundColor({ color: "#3498db" });
+      wasActive = true;
+      if (!badgeTimer) badgeTimer = setInterval(syncBadgeOnce, 1500);
+    } else {
+      stopBadgePolling();
+      if (wasActive) {
+        wasActive = false;
+        flashBadge("✓", "#27ae60", 2000);
+      } else if (!flashTimer) {
+        chrome.action.setBadgeText({ text: "" });
+      }
+    }
+  } catch {
+    stopBadgePolling();
+    wasActive = false;
+    if (!flashTimer) chrome.action.setBadgeText({ text: "" });
+  }
 }
 
 function notify(title, message) {
