@@ -87,8 +87,8 @@ let currentTabUrl = "";
 let currentTabTitle = "";
 let pollTimer = null;
 
-function syncBackgroundBadge() {
-  chrome.runtime.sendMessage({ type: "sync-badge" }).catch(() => {});
+function syncBackgroundBadge(expectActive = false) {
+  chrome.runtime.sendMessage({ type: "sync-badge", expectActive }).catch(() => {});
 }
 
 // ── init ──────────────────────────────────────────────
@@ -718,7 +718,7 @@ async function onQueued(url, title) {
   const { [STORAGE_KEY]: pending = [] } = await chrome.storage.local.get(STORAGE_KEY);
   pending.unshift(entry);
   await chrome.storage.local.set({ [STORAGE_KEY]: pending });
-  syncBackgroundBadge();
+  syncBackgroundBadge(true);
   showMsg(t("sent"), "success");
   await loadHistory();
   startPolling();

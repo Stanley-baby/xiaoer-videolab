@@ -696,6 +696,18 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"bad request: {e}".encode())
             return
 
+        _set_progress(
+            url,
+            id=_simple_hash(url),
+            title=title_hint or "",
+            status="downloading",
+            stage="resolving",
+            percent=None,
+            speed="",
+            eta="",
+            downloaded_bytes=0,
+            timestamp=datetime.datetime.now().isoformat(),
+        )
         threading.Thread(target=download, args=(url, media_url, title_hint), daemon=True).start()
 
         self.send_response(202)
@@ -740,6 +752,18 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"bad request: {e}".encode())
             return
 
+        _set_progress(
+            page_url,
+            id=_simple_hash(page_url),
+            title=Path(filename).stem,
+            status="downloading",
+            stage="video",
+            percent=None,
+            speed="",
+            eta="",
+            downloaded_bytes=0,
+            timestamp=datetime.datetime.now().isoformat(),
+        )
         threading.Thread(
             target=download_direct,
             args=(direct_url, referer, filename, page_url),

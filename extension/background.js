@@ -15,9 +15,10 @@ const STAGE_COLORS = {
 let badgeTimer = null;
 let wasActive = false;
 let flashTimer = null;
+let gracePolls = 0;
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg?.type === "sync-badge") startBadgePolling();
+  if (msg?.type === "sync-badge") startBadgePolling(Boolean(msg.expectActive));
 });
 chrome.runtime.onStartup.addListener(() => syncBadgeOnce());
 chrome.runtime.onInstalled.addListener(() => syncBadgeOnce());
@@ -75,9 +76,15 @@ function stopBadgePolling() {
   if (badgeTimer) { clearInterval(badgeTimer); badgeTimer = null; }
 }
 
-function startBadgePolling() {
-  syncBadgeOnce();
+function startBadgePolling(expectActive = false) {
+  if (expectActive && chrome.action) {
+    gracePolls = 2;
+    if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
+    chrome.action.setBadgeText({ text: "…" });
+    chrome.action.setBadgeBackgroundColor({ color: STAGE_COLORS.resolving });
+  }
   if (!badgeTimer) badgeTimer = setInterval(syncBadgeOnce, 1500);
+  syncBadgeOnce();
 }
 
 async function syncBadgeOnce() {
@@ -90,6 +97,7 @@ async function syncBadgeOnce() {
       ? entries.filter((e) => e.status === "queued" || e.status === "downloading")
       : [];
     if (active.length > 0) {
+      gracePolls = 0;
       if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
       const first = active[0];
       const text = typeof first.percent === "number" ? `${Math.round(first.percent)}%` : "…";
@@ -98,6 +106,8 @@ async function syncBadgeOnce() {
       chrome.action.setBadgeBackgroundColor({ color });
       wasActive = true;
       if (!badgeTimer) badgeTimer = setInterval(syncBadgeOnce, 1500);
+    } else if (gracePolls > 0) {
+      gracePolls -= 1;
     } else {
       stopBadgePolling();
       if (wasActive) {
@@ -109,6 +119,7 @@ async function syncBadgeOnce() {
     }
   } catch {
     stopBadgePolling();
+    gracePolls = 0;
     wasActive = false;
     if (!flashTimer) chrome.action.setBadgeText({ text: "" });
   }
