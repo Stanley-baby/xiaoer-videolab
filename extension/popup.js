@@ -17,7 +17,7 @@ const LOCALES = {
     startBtn: "Start Service", download: "Download Video",
     detecting: "Detecting...", files: "{n} file(s)",
     done: "Done", downloading: "Downloading", queued: "Queued", failed: "Failed",
-    resolving: "Preparing...", merging: "Merging...",
+    resolving: "Preparing...", merging: "Merging...", audioPrefix: "Audio",
     play: "Play", openFolder: "Open Folder", redownload: "Redownload", retry: "Retry",
     sent: "Download request sent", started: "Daemon started",
     startFailed: "Start failed: {msg}", notInstalled: "Run install.sh first",
@@ -38,7 +38,7 @@ const LOCALES = {
     startBtn: "启动服务", download: "下载视频",
     detecting: "检测中...", files: "{n} 个文件",
     done: "完成", downloading: "下载中", queued: "等待中", failed: "失败",
-    resolving: "解析中...", merging: "合并中...",
+    resolving: "解析中...", merging: "合并中...", audioPrefix: "音频",
     play: "播放", openFolder: "打开文件夹", redownload: "重下", retry: "重试",
     sent: "下载请求已发送", started: "Daemon 已启动",
     startFailed: "启动失败: {msg}", notInstalled: "需要先运行 install.sh",
@@ -274,7 +274,8 @@ function formatProgress(item) {
   if (item.stage === "merging") return t("merging");
   if (item.stage === "resolving" || item.status === "queued") return t("resolving");
   if (typeof item.percent === "number") {
-    const parts = [`${Math.round(item.percent)}%`];
+    const pctText = `${Math.round(item.percent)}%`;
+    const parts = [item.stage === "audio" ? `${t("audioPrefix")} ${pctText}` : pctText];
     if (item.speed) parts.push(item.speed);
     if (item.eta) parts.push(item.eta);
     return parts.join(" · ");
@@ -304,10 +305,12 @@ function createItem(item) {
   }
 
   const isActive = item.status === "queued" || item.status === "downloading";
+  const stageKey = item.status === "queued" ? "resolving" : (item.stage || "video");
+  const stageCls = isActive ? ` stage-${stageKey}` : "";
   const hasPct = typeof item.percent === "number";
   const fillStyle = hasPct ? `width:${Math.max(0, Math.min(100, item.percent))}%` : "";
   const progressHtml = isActive ? `
-      <div class="item-progress">
+      <div class="item-progress${stageCls}">
         <div class="progress-track"><div class="progress-fill${hasPct ? "" : " indeterminate"}" style="${fillStyle}"></div></div>
         <span class="progress-text">${escHtml(formatProgress(item))}</span>
       </div>` : "";
@@ -316,7 +319,7 @@ function createItem(item) {
     <div class="item-content">
       <div class="item-title" title="${escAttr(title)}">${escHtml(title)}</div>
       <div class="item-meta">
-        <span class="status ${statusClass}" title="${statusLabel}"><span class="dot ${statusDot}"></span></span>
+        <span class="status ${statusClass}" title="${statusLabel}"><span class="dot ${statusDot}${stageCls}"></span></span>
         <span class="item-url">${escHtml(host)}</span>
         <span class="item-time">${time}</span>
       </div>${progressHtml}

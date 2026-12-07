@@ -12,6 +12,10 @@
   --warning: #e67e22;
   --error: #c0392b;
   --pending: #3498db;
+  --stage-resolving: #64748b;
+  --stage-video: #3498db;
+  --stage-audio: #8b5cf6;
+  --stage-merging: #0d9488;
   --radius: 8px;
   --shadow: 0 1px 3px rgba(0,0,0,0.08);
 }
@@ -310,7 +314,7 @@ body {
   height: 100%;
   background: var(--pending);
   border-radius: 999px;
-  transition: width 0.25s ease;
+  transition: width 0.25s ease, background-color 0.25s ease;
 }
 
 .progress-fill.indeterminate {
@@ -328,7 +332,27 @@ body {
   color: var(--pending);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  transition: color 0.25s ease;
 }
+
+.dot-pending.stage-resolving,
+.stage-resolving .progress-fill { background: var(--stage-resolving); }
+.stage-resolving .progress-text { color: var(--stage-resolving); }
+
+.dot-pending.stage-video,
+.dot-pending.stage-downloading,
+.stage-video .progress-fill,
+.stage-downloading .progress-fill { background: var(--stage-video); }
+.stage-video .progress-text,
+.stage-downloading .progress-text { color: var(--stage-video); }
+
+.dot-pending.stage-audio,
+.stage-audio .progress-fill { background: var(--stage-audio); }
+.stage-audio .progress-text { color: var(--stage-audio); }
+
+.dot-pending.stage-merging,
+.stage-merging .progress-fill { background: var(--stage-merging); }
+.stage-merging .progress-text { color: var(--stage-merging); }
 
 /* ── empty state ── */
 

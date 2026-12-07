@@ -4,6 +4,13 @@
 const DAEMON = "http://127.0.0.1:7788";
 const APP = "Xiaoer VideoLab";
 const STORAGE_KEY = "videolab_pending";
+const STAGE_COLORS = {
+  resolving: "#64748b",
+  video: "#3498db",
+  downloading: "#3498db",
+  audio: "#8b5cf6",
+  merging: "#0d9488",
+};
 
 let badgeTimer = null;
 let wasActive = false;
@@ -86,8 +93,9 @@ async function syncBadgeOnce() {
       if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
       const first = active[0];
       const text = typeof first.percent === "number" ? `${Math.round(first.percent)}%` : "…";
+      const color = STAGE_COLORS[first.stage] || "#3498db";
       chrome.action.setBadgeText({ text });
-      chrome.action.setBadgeBackgroundColor({ color: "#3498db" });
+      chrome.action.setBadgeBackgroundColor({ color });
       wasActive = true;
       if (!badgeTimer) badgeTimer = setInterval(syncBadgeOnce, 1500);
     } else {

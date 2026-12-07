@@ -120,6 +120,21 @@ _active_downloads_lock = threading.Lock()
 _YT_PROGRESS_RE = re.compile(
     r"\[download\]\s+(\d+(?:\.\d+)?)%(?:.*?\bat\s+(\S+))?(?:.*?\bETA\s+(\S+))?"
 )
+_YT_FORMATS_RE = re.compile(
+    r"\[info\]\s+.+?:\s+Downloading\s+\d+\s+format\(s\):\s+(\S+)"
+)
+
+
+def _map_progress(total_streams: int, stream_idx: int, raw_pct: float, last_pct: float) -> tuple[str, float]:
+    if total_streams >= 2:
+        if stream_idx <= 1:
+            stage, overall = "video", raw_pct * 0.85
+        else:
+            stage, overall = "audio", 85.0 + raw_pct * 0.14
+    else:
+        stage, overall = "video", raw_pct
+    overall = max(last_pct, min(100.0, overall))
+    return stage, round(overall, 1)
 
 
 def _set_progress(url: str, **fields) -> None:
@@ -242,23 +257,34 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
             _active_downloads[url] = proc
         tail: list[str] = []
         deadline = time.monotonic() + 3600
+        total_streams = 1
+        stream_idx = 0
+        last_pct = 0.0
         try:
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
                     line = raw_line.rstrip("\r\n")
+                    m_fmt = _YT_FORMATS_RE.search(line)
+                    if m_fmt and "+" in m_fmt.group(1):
+                        total_streams = 2
+                    if "[download] Destination:" in line:
+                        stream_idx += 1
                     m = _YT_PROGRESS_RE.search(line)
                     if m:
-                        pct = min(100.0, float(m.group(1)))
+                        raw_pct = min(100.0, float(m.group(1)))
+                        stage, overall_pct = _map_progress(total_streams, stream_idx, raw_pct, last_pct)
+                        last_pct = overall_pct
                         spd = m.group(2) or ""
                         eta = m.group(3) or ""
                         _set_progress(
                             url,
-                            stage="downloading",
-                            percent=pct,
+                            stage=stage,
+                            percent=overall_pct,
                             speed="" if spd.lower() == "unknown" else spd,
                             eta="" if eta.lower() == "unknown" else eta,
                         )
                     elif "[Merger]" in line or "[Fixup" in line or "[ExtractAudio]" in line:
+                        last_pct = 100.0
                         _set_progress(url, stage="merging", percent=100.0, speed="", eta="")
                     # Keep summary/error/destination lines; drop intermediate % lines so tail stays bounded.
                     if not (line.startswith("[download]") and "% of" in line and " in " not in line):
@@ -421,7 +447,7 @@ def download_direct(direct_url: str, referer: str, filename: str, page_url: str)
         id=_simple_hash(page_url),
         title=title,
         status="downloading",
-        stage="downloading",
+        stage="video",
         percent=None,
         speed="",
         eta="",
