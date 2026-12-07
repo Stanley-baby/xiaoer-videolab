@@ -168,14 +168,18 @@ def _platform_name(url: str) -> str:
     return parts[0] if parts and parts[0] else "video"
 
 
-def download(url: str) -> None:
+def download(url: str, media_url: str = "", title_hint: str = "") -> None:
     log(f"[start] {url}")
     notify(APP_NAME, f"Downloading {url[:80]}")
     DOWNLOADS.mkdir(parents=True, exist_ok=True)
     # Filename = 平台_标题_下载日期 (no 小耳 branding — files get shared with others).
     platform = _platform_name(url)
     date = datetime.datetime.now().strftime("%Y%m%d")
-    output_tpl = str(DOWNLOADS / f"{platform}_%(title).120s_{date}.%(ext)s")
+    if media_url and title_hint:
+        safe_title = _safe_filename(title_hint)[:120].replace("%", "%%")
+        output_tpl = str(DOWNLOADS / f"{platform}_{safe_title}_{date}.%(ext)s")
+    else:
+        output_tpl = str(DOWNLOADS / f"{platform}_%(title).120s_{date}.%(ext)s")
     fmt = (
         f"bv*[height<={MAX_HEIGHT}][ext=mp4]+ba[ext=m4a]/"
         f"b[height<={MAX_HEIGHT}][ext=mp4]/"
@@ -195,7 +199,7 @@ def download(url: str) -> None:
     ]
     if COOKIES_BROWSER:
         cmd += ["--cookies-from-browser", COOKIES_BROWSER]
-    cmd.append(url)
+    cmd.append(media_url or url)
 
     log("$ " + " ".join(shlex.quote(c) for c in cmd))
     try:
@@ -560,6 +564,12 @@ class Handler(BaseHTTPRequestHandler):
             url = data["url"]
             if not isinstance(url, str) or not url.startswith(("http://", "https://")):
                 raise ValueError("url must be http(s)")
+            media_url = data.get("mediaUrl") or ""
+            if media_url and (not isinstance(media_url, str) or not media_url.startswith(("http://", "https://"))):
+                raise ValueError("mediaUrl must be http(s)")
+            title_hint = data.get("title") or ""
+            if not isinstance(title_hint, str):
+                title_hint = ""
         except Exception as e:
             self.send_response(400)
             self._cors()
@@ -568,7 +578,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"bad request: {e}".encode())
             return
 
-        threading.Thread(target=download, args=(url,), daemon=True).start()
+        threading.Thread(target=download, args=(url, media_url, title_hint), daemon=True).start()
 
         self.send_response(202)
         self._cors()

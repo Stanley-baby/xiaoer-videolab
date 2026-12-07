@@ -356,7 +356,7 @@ async function onDownload() {
   const feed = feedSiteFor(currentTabUrl);
   if (feed) {
     const found = await resolveFeedPost(feed);
-    if (found) return startDownload(found.url, found.title);
+    if (found) return startDownload(found.url, found.title, found.mediaUrl);
     if (!feed.isPostUrl(currentTabUrl)) {
       showMsg(t("feedNoVideo"), "error");
       return;
@@ -385,15 +385,20 @@ function feedSiteFor(url) {
 async function resolveFeedPost(feed) {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const injection = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: feed.find });
+    const injection = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: feed.find,
+      world: "MAIN",
+    });
     return (injection && injection[0] && injection[0].result) || null;
   } catch { return null; }
 }
 
-// Injected into an X/Twitter tab. Picks the playing video, else the one most on screen,
-// and returns the URL of the tweet that owns it. Each tweet is an <article>; its
-// timestamp is wrapped in a link to /<user>/status/<id>. A quoted tweet sits inside the
-// outer article with its own timestamp, so take the last status link *before* the video.
+// Injected into an X/Twitter tab (MAIN world). Picks the playing video, else the one
+// most on screen, and returns { url, title, mediaUrl }. Each tweet is an <article>; its
+// timestamp is wrapped in a link to /<user>/status/<id> (with location.pathname fallback
+// on single-post pages where the timestamp sits below the video). Also reads React Fiber
+// video_info.variants so login-gated tweets download without daemon cookie access.
 function findXPostWithVideo() {
   const vh = window.innerHeight;
   const onScreen = (el) => {
@@ -405,18 +410,74 @@ function findXPostWithVideo() {
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score);
 
+  const extractMediaUrl = (article) => {
+    const key =
+      Object.keys(article).find((k) => k.startsWith("__reactFiber$")) ||
+      Object.keys(article).find((k) => k.startsWith("__reactProps$"));
+    let node = key ? article[key] : null;
+    if (!node) return "";
+    const seen = new Set();
+    const byUrl = new Map();
+    const scan = (obj, depth) => {
+      if (!obj || depth > 12 || seen.has(obj) || typeof obj !== "object") return;
+      seen.add(obj);
+      if (Array.isArray(obj)) {
+        for (const item of obj.slice(0, 50)) scan(item, depth + 1);
+        return;
+      }
+      if (obj.video_info && Array.isArray(obj.video_info.variants)) {
+        for (const variant of obj.video_info.variants) {
+          if (variant && typeof variant.url === "string" && !byUrl.has(variant.url)) {
+            byUrl.set(variant.url, {
+              content_type: String(variant.content_type || ""),
+              bitrate: Number(variant.bitrate || 0),
+              url: variant.url,
+            });
+          }
+        }
+      }
+      for (const k of Object.keys(obj)) {
+        if (k === "return" || k === "child" || k === "sibling" || k === "stateNode" || k === "_owner") continue;
+        try { scan(obj[k], depth + 1); } catch {}
+      }
+    };
+    if (key.startsWith("__reactProps$")) {
+      scan(node, 0);
+    } else {
+      for (let i = 0; i < 30 && node; i++) {
+        scan(node.memoizedProps, 0);
+        scan(node.memoizedState, 0);
+        node = node.return;
+      }
+    }
+    const variants = [...byUrl.values()];
+    const hls = variants.find((x) => x.content_type.toLowerCase().includes("mpegurl") || x.url.includes(".m3u8"));
+    if (hls) return hls.url;
+    const mp4s = variants
+      .filter((x) => x.content_type.toLowerCase().includes("mp4") || x.url.includes(".mp4"))
+      .sort((a, b) => b.bitrate - a.bitrate);
+    return mp4s[0]?.url || "";
+  };
+
   for (const { v } of videos) {
     const article = v.closest("article");
+    if (!article) continue;
     let best = null;
     for (const a of article.querySelectorAll('a[href*="/status/"]')) {
       if (!a.querySelector("time")) continue;
       if (a.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) best = a;
     }
-    const m = best && best.getAttribute("href").match(/^\/([^/]+)\/status\/(\d+)/);
+    const m =
+      (best && best.getAttribute("href").match(/^\/([^/]+)\/status\/(\d+)/)) ||
+      location.pathname.match(/^\/([^/]+)\/status\/(\d+)/);
     if (!m) continue;
     const text = article.querySelector('[data-testid="tweetText"]');
     const title = ((text && text.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 80);
-    return { url: `https://x.com/${m[1]}/status/${m[2]}`, title: title || `${m[1]}_${m[2]}` };
+    return {
+      url: `https://x.com/${m[1]}/status/${m[2]}`,
+      title: title || `${m[1]}_${m[2]}`,
+      mediaUrl: extractMediaUrl(article),
+    };
   }
   return null;
 }
@@ -661,7 +722,7 @@ async function onStartDaemon() {
   }
 }
 
-async function startDownload(url, titleHint) {
+async function startDownload(url, titleHint, mediaUrl = "") {
   const btn = document.getElementById("downloadBtn");
   btn.disabled = true;
   btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> ${t("detecting")}`;
@@ -670,10 +731,11 @@ async function startDownload(url, titleHint) {
   chrome.action.setBadgeBackgroundColor({ color: "#666" });
 
   try {
+    const payload = mediaUrl ? { url, mediaUrl, title: titleHint || "" } : { url };
     const res = await fetch(`${DAEMON}/download`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(payload),
     });
     if (res.status === 202) {
       await onQueued(url, titleHint);
