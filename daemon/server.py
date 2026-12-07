@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -112,9 +113,24 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
         log(f"notify failed: {e}")
 
 
-# Track active download processes so they can be cancelled.
+# Track active download processes and live progress for /history and /cancel.
 _active_downloads: dict[str, subprocess.Popen] = {}
+_active_progress: dict[str, dict] = {}
 _active_downloads_lock = threading.Lock()
+_YT_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(\d+(?:\.\d+)?)%(?:.*?\bat\s+(\S+))?(?:.*?\bETA\s+(\S+))?"
+)
+
+
+def _set_progress(url: str, **fields) -> None:
+    with _active_downloads_lock:
+        entry = _active_progress.setdefault(url, {"url": url})
+        entry.update(fields)
+
+
+def _clear_progress(url: str) -> None:
+    with _active_downloads_lock:
+        _active_progress.pop(url, None)
 
 
 def _simple_hash(url: str) -> str:
@@ -137,6 +153,7 @@ def _append_history(entry: dict) -> None:
 def cancel_download(url: str) -> bool:
     """Kill a running download process by URL. Returns True if a process was killed."""
     with _active_downloads_lock:
+        _active_progress.pop(url, None)
         proc = _active_downloads.get(url)
         if proc and proc.poll() is None:
             proc.kill()
@@ -192,6 +209,7 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
         "--playlist-items", "1",   # if the URL is a profile/playlist, take just one — don't churn
         "--socket-timeout", "30",  # don't hang forever on a stalled connection
         "--no-mtime",
+        "--newline",
         "-f", fmt,
         "--merge-output-format", "mp4",
         "--replace-in-metadata", "title", r"[\\/:*?\"<>|]", "_",
@@ -201,18 +219,59 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
         cmd += ["--cookies-from-browser", COOKIES_BROWSER]
     cmd.append(media_url or url)
 
+    started_at = datetime.datetime.now().isoformat()
+    _set_progress(
+        url,
+        id=_simple_hash(url),
+        url=url,
+        title=title_hint or "",
+        status="downloading",
+        stage="resolving",
+        percent=None,
+        speed="",
+        eta="",
+        downloaded_bytes=0,
+        timestamp=started_at,
+    )
     log("$ " + " ".join(shlex.quote(c) for c in cmd))
+    proc = None
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
         with _active_downloads_lock:
             _active_downloads[url] = proc
+        tail: list[str] = []
+        deadline = time.monotonic() + 3600
         try:
-            stdout, stderr = proc.communicate(timeout=3600)
-            result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    m = _YT_PROGRESS_RE.search(line)
+                    if m:
+                        pct = min(100.0, float(m.group(1)))
+                        spd = m.group(2) or ""
+                        eta = m.group(3) or ""
+                        _set_progress(
+                            url,
+                            stage="downloading",
+                            percent=pct,
+                            speed="" if spd.lower() == "unknown" else spd,
+                            eta="" if eta.lower() == "unknown" else eta,
+                        )
+                    elif "[Merger]" in line or "[Fixup" in line or "[ExtractAudio]" in line:
+                        _set_progress(url, stage="merging", percent=100.0, speed="", eta="")
+                    # Keep summary/error/destination lines; drop intermediate % lines so tail stays bounded.
+                    if not (line.startswith("[download]") and "% of" in line and " in " not in line):
+                        tail.append(line)
+                        if len(tail) > 300:
+                            tail = tail[-200:]
+            remaining = max(1.0, deadline - time.monotonic())
+            rc = proc.wait(timeout=remaining)
         finally:
             with _active_downloads_lock:
                 _active_downloads.pop(url, None)
-        tail = (result.stdout + result.stderr).strip().splitlines()
+            _clear_progress(url)
         timestamp = datetime.datetime.now().isoformat()
 
         def _parse_filepath() -> str:
@@ -243,7 +302,7 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
             cleaned = re.sub(r"\s\[[\w-]+\]$", "", name)
             return cleaned if cleaned else name
 
-        if result.returncode == 0:
+        if rc == 0:
             log(f"[done] {url}")
             for line in tail[-15:]:
                 log("  " + line)
@@ -265,10 +324,10 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
             }
             _append_history(history_entry)
         else:
-            log(f"[fail] {url} rc={result.returncode}")
+            log(f"[fail] {url} rc={rc}")
             for line in tail[-15:]:
                 log("  " + line)
-            err = tail[-1] if tail else f"rc={result.returncode}"
+            err = tail[-1] if tail else f"rc={rc}"
             notify(f"{APP_NAME} ❌", err[:120])
             _append_history({
                 "id": _simple_hash(url),
@@ -281,6 +340,9 @@ def download(url: str, media_url: str = "", title_hint: str = "") -> None:
                 "status": "failed",
             })
     except subprocess.TimeoutExpired:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         log(f"[timeout] {url}")
         notify(f"{APP_NAME} ⏱", "Download timed out (1 hour)")
         _append_history({
@@ -355,17 +417,38 @@ def download_direct(direct_url: str, referer: str, filename: str, page_url: str)
             "timestamp": datetime.datetime.now().isoformat(), "status": "failed",
         })
 
+    _set_progress(
+        page_url,
+        id=_simple_hash(page_url),
+        url=page_url,
+        title=title,
+        status="downloading",
+        stage="downloading",
+        percent=None,
+        speed="",
+        eta="",
+        downloaded_bytes=0,
+        timestamp=timestamp,
+    )
     log("$ " + " ".join(shlex.quote(c) for c in cmd))
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                 text=True, env=env)
         with _active_downloads_lock:
             _active_downloads[page_url] = proc
         try:
-            _, stderr = proc.communicate(timeout=3600)
+            deadline = time.monotonic() + 3600
+            while proc.poll() is None:
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(cmd, 3600)
+                if out.is_file():
+                    _set_progress(page_url, downloaded_bytes=out.stat().st_size)
+                time.sleep(0.5)
+            stderr = proc.stderr.read() if proc.stderr else ""
         finally:
             with _active_downloads_lock:
                 _active_downloads.pop(page_url, None)
+            _clear_progress(page_url)
 
         ok = proc.returncode == 0 and out.is_file() and out.stat().st_size > 0
         if ok:
@@ -501,16 +584,27 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/history":
-            entries = []
+            with _active_downloads_lock:
+                active_entries = [dict(v) for v in reversed(list(_active_progress.values()))]
+            file_entries = []
             if HISTORY_FILE.is_file():
                 with _history_lock:
                     lines = HISTORY_FILE.read_text().strip().splitlines()
                 for line in lines[-50:]:
                     try:
-                        entries.append(json.loads(line))
+                        file_entries.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-            entries.reverse()
+            file_entries.reverse()
+            entries = []
+            seen_urls = set()
+            for item in active_entries + file_entries:
+                u = item.get("url")
+                if u and u in seen_urls:
+                    continue
+                if u:
+                    seen_urls.add(u)
+                entries.append(item)
             body = json.dumps(entries, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self._cors()

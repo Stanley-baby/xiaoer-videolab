@@ -17,6 +17,7 @@ const LOCALES = {
     startBtn: "Start Service", download: "Download Video",
     detecting: "Detecting...", files: "{n} file(s)",
     done: "Done", downloading: "Downloading", queued: "Queued", failed: "Failed",
+    resolving: "Preparing...", merging: "Merging...",
     play: "Play", openFolder: "Open Folder", redownload: "Redownload", retry: "Retry",
     sent: "Download request sent", started: "Daemon started",
     startFailed: "Start failed: {msg}", notInstalled: "Run install.sh first",
@@ -37,6 +38,7 @@ const LOCALES = {
     startBtn: "启动服务", download: "下载视频",
     detecting: "检测中...", files: "{n} 个文件",
     done: "完成", downloading: "下载中", queued: "等待中", failed: "失败",
+    resolving: "解析中...", merging: "合并中...",
     play: "播放", openFolder: "打开文件夹", redownload: "重下", retry: "重试",
     sent: "下载请求已发送", started: "Daemon 已启动",
     startFailed: "启动失败: {msg}", notInstalled: "需要先运行 install.sh",
@@ -84,6 +86,7 @@ const ICONS = {
 let currentTabUrl = "";
 let currentTabTitle = "";
 let pollTimer = null;
+let _hadActive = false;
 
 // ── init ──────────────────────────────────────────────
 
@@ -173,7 +176,9 @@ async function loadHistory() {
   } catch { /* daemon offline */ }
 
   const daemonByUrl = {};
-  for (const e of daemonEntries) daemonByUrl[e.url] = e;
+  for (const e of daemonEntries) {
+    if (e.url && !daemonByUrl[e.url]) daemonByUrl[e.url] = e;
+  }
 
   const activePending = pending.filter(p => {
     const d = daemonByUrl[p.url];
@@ -185,17 +190,26 @@ async function loadHistory() {
   const seen = new Set();
   const combined = [];
 
-  // 1. Active pending (in-progress downloads) — highest priority
-  for (const p of activePending) { combined.push(p); seen.add(p.url); }
-  // 2. Daemon entries (completed downloads from server)
+  // 1. Live active downloads from daemon (carry real percent/speed/eta/stage)
+  for (const d of daemonEntries) {
+    if ((d.status === "queued" || d.status === "downloading") && !seen.has(d.url)) {
+      combined.push(d);
+      seen.add(d.url);
+    }
+  }
+  // 2. Local queued entries not yet reported by daemon
+  for (const p of activePending) { if (!seen.has(p.url)) { combined.push(p); seen.add(p.url); } }
+  // 3. Daemon completed/failed entries
   for (const d of daemonEntries) { if (!seen.has(d.url)) { combined.push(d); seen.add(d.url); } }
-  // 3. Cache fallback — keeps completed items visible even if daemon
+  // 4. Cache fallback — keeps completed items visible even if daemon
   //    temporarily returns empty data mid-download (prevents list shrinkage)
   if (cached) {
     for (const c of cached) { if (!seen.has(c.url)) { combined.push(c); seen.add(c.url); } }
   }
 
   if (combined.length === 0) {
+    stopPolling();
+    if (_hadActive) { chrome.action.setBadgeText({ text: "" }); _hadActive = false; }
     if (!cached || cached.length === 0) {
       if (!daemonOnline) { show("daemonOffline"); applyTranslations(); return; }
       show("emptyState"); applyTranslations(); return;
@@ -203,12 +217,23 @@ async function loadHistory() {
     return;
   }
 
+  const activeItems = combined.filter(e => e.status === "queued" || e.status === "downloading");
+  const hasActive = activeItems.length > 0;
+  if (hasActive) {
+    const first = activeItems[0];
+    const badgeText = typeof first.percent === "number" ? `${Math.round(first.percent)}%` : "…";
+    chrome.action.setBadgeText({ text: badgeText });
+    chrome.action.setBadgeBackgroundColor({ color: "#3498db" });
+    startPolling();
+  } else {
+    if (_hadActive) chrome.action.setBadgeText({ text: "" });
+    stopPolling();
+  }
+  _hadActive = hasActive;
+
   await chrome.storage.local.set({ [CACHE_KEY]: combined });
   if (cached && JSON.stringify(cached) === JSON.stringify(combined)) return;
   renderHistory(combined);
-
-  if (activePending.length > 0) startPolling();
-  else stopPolling();
 }
 
 // ── render ────────────────────────────────────────────
@@ -252,6 +277,22 @@ function renderHistory(entries) {
   }
 }
 
+function formatProgress(item) {
+  if (item.stage === "merging") return t("merging");
+  if (item.stage === "resolving" || item.status === "queued") return t("resolving");
+  if (typeof item.percent === "number") {
+    const parts = [`${Math.round(item.percent)}%`];
+    if (item.speed) parts.push(item.speed);
+    if (item.eta) parts.push(item.eta);
+    return parts.join(" · ");
+  }
+  if (typeof item.downloaded_bytes === "number" && item.downloaded_bytes > 0) {
+    const mb = item.downloaded_bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MiB` : `${Math.round(item.downloaded_bytes / 1024)} KiB`;
+  }
+  return t("downloading");
+}
+
 function createItem(item) {
   const el = document.createElement("div");
   el.className = "history-item";
@@ -269,6 +310,15 @@ function createItem(item) {
     default: statusDot = ""; statusLabel = item.status || ""; statusClass = "";
   }
 
+  const isActive = item.status === "queued" || item.status === "downloading";
+  const hasPct = typeof item.percent === "number";
+  const fillStyle = hasPct ? `width:${Math.max(0, Math.min(100, item.percent))}%` : "";
+  const progressHtml = isActive ? `
+      <div class="item-progress">
+        <div class="progress-track"><div class="progress-fill${hasPct ? "" : " indeterminate"}" style="${fillStyle}"></div></div>
+        <span class="progress-text">${escHtml(formatProgress(item))}</span>
+      </div>` : "";
+
   el.innerHTML = `
     <div class="item-content">
       <div class="item-title" title="${escAttr(title)}">${escHtml(title)}</div>
@@ -276,7 +326,7 @@ function createItem(item) {
         <span class="status ${statusClass}" title="${statusLabel}"><span class="dot ${statusDot}"></span></span>
         <span class="item-url">${escHtml(host)}</span>
         <span class="item-time">${time}</span>
-      </div>
+      </div>${progressHtml}
     </div>
     <span class="item-actions" data-url="${escAttr(item.url)}" data-path="${escAttr(item.filepath || "")}"></span>
   `;
@@ -751,7 +801,7 @@ async function startDownload(url, titleHint, mediaUrl = "") {
     showMsg(t("daemonOfflineMsg"), "error");
   }
 
-  btn.disabled = /^https?:/.test(currentTabUrl);
+  btn.disabled = !/^https?:/.test(currentTabUrl);
   btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> ${t("download")}`;
 }
 
@@ -760,10 +810,8 @@ async function startDownload(url, titleHint, mediaUrl = "") {
 function startPolling() {
   if (pollTimer) return;
   pollTimer = setInterval(async () => {
-    const { [STORAGE_KEY]: pending = [] } = await chrome.storage.local.get(STORAGE_KEY);
-    if (pending.length === 0) { stopPolling(); return; }
     await loadHistory();
-  }, 5000);
+  }, 1000);
 }
 
 function stopPolling() {
